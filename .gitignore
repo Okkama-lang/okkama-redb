@@ -1,0 +1,6 @@
+target/
+.test/
+.cargo/
+pkg/
+*.redb
+.DS_Store
