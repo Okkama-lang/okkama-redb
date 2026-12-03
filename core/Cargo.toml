@@ -1,0 +1,15 @@
+[package]
+name = "okkama-redb-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+description = "redb session logic for the okkama-redb package: databases, typed tables, transactions, cursors and error classification. No Okkama SDK code."
+
+[dependencies]
+# Pinned exactly: 5.0.1 fixes compact() leaving free space and changes the
+# integrity check on read-only opens (CHANGELOG), and the file format of 5.x
+# is what the package documents.
+redb = { version = "=5.0.1" }
+
+[workspace]
