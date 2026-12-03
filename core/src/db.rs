@@ -219,7 +219,7 @@ impl Db {
             Durability::TwoPhase => write.set_two_phase_commit(true),
             Durability::None => write.set_durability(redb::Durability::None)?,
         }
-        Ok(Some(self.txn(TxnState::Write(write))))
+        Ok(Some(self.txn(TxnState::Write(Box::new(write)))))
     }
 
     /// Closes the file: later transactions fail with `closed`, and read
@@ -261,9 +261,13 @@ impl Db {
     }
 }
 
+/// Entries as encoded keys and values, in the order read.
+pub type Batch = Vec<(Vec<u8>, Vec<u8>)>;
+
 enum TxnState {
     Read(ReadTransaction),
-    Write(WriteTransaction),
+    // Boxed: a write transaction is far larger than the other states.
+    Write(Box<WriteTransaction>),
     Done(Outcome),
 }
 
@@ -374,7 +378,7 @@ impl Txn {
         max_items: usize,
         max_bytes: usize,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
+    ) -> Result<Batch, Error> {
         // Resume strictly after the last key handed out.
         let (lower, upper) = match (after, reverse) {
             (None, _) => (lower.clone(), upper.clone()),
@@ -407,7 +411,7 @@ impl Txn {
         let TxnState::Write(write) = std::mem::replace(&mut *state, TxnState::Done(Outcome::Unknown)) else {
             unreachable!()
         };
-        match write.commit() {
+        match (*write).commit() {
             Ok(()) => {
                 *state = TxnState::Done(Outcome::Committed);
                 Ok(())
@@ -426,7 +430,7 @@ impl Txn {
     pub fn end(&self) -> Result<(), Error> {
         let mut state = self.lock();
         match std::mem::replace(&mut *state, TxnState::Done(Outcome::Aborted)) {
-            TxnState::Write(write) => write.abort().map_err(Error::from),
+            TxnState::Write(write) => (*write).abort().map_err(Error::from),
             TxnState::Read(read) => {
                 drop(read);
                 Ok(())
@@ -492,7 +496,7 @@ impl Cursor {
         max_items: usize,
         max_bytes: usize,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
+    ) -> Result<Batch, Error> {
         if let Some(after) = after {
             self.spec.key.check(after)?;
         }
@@ -542,7 +546,7 @@ trait ReadableTableDyn<K: Datum, V: Datum> {
         max_items: usize,
         max_bytes: usize,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error>;
+    ) -> Result<Batch, Error>;
 }
 
 fn decoded<K: Datum>(bound: &Bound<Vec<u8>>) -> Result<Bound<K::SelfType<'_>>, Error> {
@@ -591,7 +595,7 @@ impl<K: Datum, V: Datum, T: ReadableTable<K, V>> ReadableTableDyn<K, V> for T {
         max_items: usize,
         max_bytes: usize,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
+    ) -> Result<Batch, Error> {
         let lower = decoded::<K>(lower)?;
         let upper = decoded::<K>(upper)?;
         let mut batch = Vec::new();
@@ -650,7 +654,7 @@ struct Scan<'a> {
 }
 
 impl TableOp for Scan<'_> {
-    type Output = Vec<(Vec<u8>, Vec<u8>)>;
+    type Output = Batch;
     fn run<K: Datum, V: Datum>(self, spec: &Spec) -> Result<Self::Output, Error> {
         with_table::<K, V, _>(self.state, spec, Vec::new(), |table| {
             table.scan_encoded(self.lower, self.upper, self.reverse, self.max_items, self.max_bytes, self.stop)

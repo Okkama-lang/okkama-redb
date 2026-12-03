@@ -9,5 +9,5 @@ mod db;
 mod error;
 
 pub use datum::{Datum, Kind, Spec};
-pub use db::{Counters, Cursor, Db, Durability, Options, Outcome, Txn};
+pub use db::{Batch, Counters, Cursor, Db, Durability, Options, Outcome, Txn};
 pub use error::{Error, code};
