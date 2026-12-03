@@ -1,0 +1,228 @@
+module suite/cursors;
+
+import "src/redb" take Redb, Database, Table, Cursor, Entry, Bound, Bytes, Text, Int64, RedbError;
+import "fs/temp" take TemporaryDirectory;
+import "async/atomic" take Atomic;
+import "async/timeout" take Within, TimedOut;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+import "io/stdout" take Stdout;
+
+// Range cursors: key order, bounds, reverse, batches, early stop, release of
+// handles, and a cancelled batch that loses nothing.
+
+// A database in a fresh directory with table t (Int64 to Bytes) holding
+// keys -10 .. 9, each value three bytes.
+object Filled {
+    has dir is TemporaryDirectory;
+    has path is string;
+
+    // The directory; nothing is open yet.
+    Filled(name is string) {
+        let scratch = TemporaryDirectory(prefix: "okkama-redb-");
+        dir = scratch;
+        path = scratch.path().child(name).string();
+    }
+
+    // The table.
+    table() is Table<int, @byte> {
+        Table(name: "t", keys: Int64(), values: Bytes());
+    }
+
+    // Opens the file and fills the table.
+    async opened() is Database {
+        let db = await Redb(path: path).open();
+        let txn = await db.write();
+        for -10..10 -> k {
+            await self.table().put(txn, k, [byte(k + 10), byte(k + 10), byte(k + 10)]);
+        }
+        await txn.commit();
+        db;
+    }
+}
+
+async test "keys come in order, within bounds, both ways, in batches" {
+    let filled = Filled("order.redb");
+    let db = await filled.opened();
+    let t = filled.table();
+    let read = await db.read();
+    let all = Atomic(@int());
+    for await t.entries(txn: read, batch: 3) -> entry {
+        all.replace(all.value() + [entry.key()]);
+    }
+    test.is(all.value(), (-10..10).map() -> k {
+        k;
+    });
+
+    let some = Atomic(@int());
+    for await t.range(
+        txn: read,
+        start: Bound.included(-2),
+        end: Bound.excluded(3),
+        batch: 2
+    ) -> entry {
+        some.replace(some.value() + [entry.key()]);
+        test.is(
+            entry.value(),
+            [byte(entry.key() + 10), byte(entry.key() + 10), byte(entry.key() + 10)]
+        );
+    }
+    test.is(some.value(), [-2, -1, 0, 1, 2]);
+
+    let back = Atomic(@int());
+    for await t.range(
+        txn: read,
+        start: Bound.excluded(-2),
+        end: Bound.included(3),
+        reverse: true,
+        batch: 1
+    ) -> entry {
+        back.replace(back.value() + [entry.key()]);
+    }
+    test.is(back.value(), [3, 2, 1, 0, -1]);
+
+    let open_end = Atomic(@int());
+    for await t.range(read, Bound.included(8), Bound<int>.unbounded) -> entry {
+        open_end.replace(open_end.value() + [entry.key()]);
+    }
+    test.is(open_end.value(), [8, 9]);
+
+    let nothing = Atomic(0);
+    for await t.range(read, Bound.included(6), Bound.included(2)) -> _entry {
+        nothing.replace(nothing.value() + 1);
+    }
+    for await t.range(read, Bound.included(5), Bound.excluded(5)) -> _entry {
+        nothing.replace(nothing.value() + 1);
+    }
+    test.is(nothing.value(), 0);
+    await db.close();
+}
+
+async test "text keys order by their UTF-8 bytes" {
+    let dir = TemporaryDirectory(prefix: "okkama-redb-");
+    let db = await Redb(path: dir.path().child("text.redb").string()).open();
+    let words = Table(name: "words", keys: Text(), values: Int64());
+    let txn = await db.write();
+    for ["pear", "apple", "\u{e9}clair", "Zebra", ""] -> word {
+        await words.put(txn, word, word.length());
+    }
+    await txn.commit();
+    let seen = Atomic(@string());
+    for await words.entries(await db.read()) -> entry {
+        seen.replace(seen.value() + [entry.key()]);
+    }
+    test.is(seen.value(), ["", "Zebra", "apple", "pear", "\u{e9}clair"]);
+    await db.close();
+}
+
+async test "a batch holds at most batch entries and about batch_bytes" {
+    let filled = Filled("batches.redb");
+    let db = await filled.opened();
+    let t = filled.table();
+    let read = await db.read();
+    // 11 bytes an entry (8-byte key, 3-byte value): a 1-byte budget still
+    // makes progress, one entry per batch.
+    let count = Atomic(0);
+    for await t.entries(txn: read, batch: 100, batch_bytes: 1) -> _entry {
+        count.replace(count.value() + 1);
+    }
+    test.is(count.value(), 20);
+    test.is(
+        test.throws(RedbError) {
+            t.entries(txn: read, batch: 0);
+        },
+        RedbError.invalid_argument("batch and batch_bytes must be positive")
+    );
+    await db.close();
+}
+
+async test "stopping early, many times, leaks no handle" {
+    let filled = Filled("early.redb");
+    let db = await filled.opened();
+    let t = filled.table();
+    for 0..200 -> _ {
+        let read = await db.read();
+        for await t.entries(txn: read, batch: 1) -> entry {
+            last if entry.key() == -10;
+        }
+    }
+    test.is([db.transactions(), db.cursors()], [0, 0]);
+
+    // A cursor holds its snapshot even when its transaction object is gone:
+    // compaction must wait for it.
+    let kept = Holder(db: db, table: t);
+    let cursor = await kept.cursor();
+    test.is(db.cursors(), 1);
+    let compacted = try {
+        await db.compact();
+        "compacted";
+    }
+    catch RedbError.in_use(_message) {
+        "in_use";
+    };
+    test.is(compacted, "in_use");
+    test.ok((await cursor.next()) != Maybe<Entry<int, @byte>>.none);
+    cursor.close();
+    test.is(
+        test.throws(RedbError) {
+            await cursor.next();
+        },
+        RedbError.ended
+    );
+    test.is([db.transactions(), db.cursors()], [0, 0]);
+    await db.compact();
+    test.is(await db.check_integrity(), true);
+    await db.close();
+}
+
+async test "a cancelled batch is read again, not skipped" {
+    let filled = Filled("cancel.redb");
+    let db = await filled.opened();
+    let t = filled.table();
+    let read = await db.read();
+    let cursor = t.entries(txn: read, batch: 4);
+    let first = await cursor.next() else throw RedbError.ended;
+    test.is(first.key(), -10);
+    // A limit of zero cancels the refill the cursor needs after its first
+    // batch of four.
+    for 0..3 -> _ {
+        await cursor.next();
+    }
+    let outcome = try {
+        await Within(origin: cursor.next(), limit: Duration(seconds: 0.rat()), clock: SystemClock())
+            .outcome();
+        "answered";
+    }
+    catch e is TimedOut {
+        "timed out";
+    };
+    test.ok(outcome == "timed out" || outcome == "answered");
+    Stdout().writeln("    the zero-limit refill: ", outcome);
+    // Whatever happened to that batch, the walk goes on without a gap.
+    let rest = Atomic(@int());
+    if outcome == "answered" {
+        rest.replace([-6]);
+    }
+    for await cursor -> entry {
+        rest.replace(rest.value() + [entry.key()]);
+    }
+    test.is(rest.value(), (-6..10).map() -> k {
+        k;
+    });
+    await db.close();
+}
+
+// Makes a cursor whose transaction object goes out of scope at once.
+object Holder {
+    has db is Database;
+    has table is Table<int, @byte>;
+
+    // Cursors of table in db.
+    Holder(:db, :table);
+
+    // A cursor over a read transaction this action does not keep.
+    async cursor() is Cursor<int, @byte> {
+        let read = await db.read();
+        table.entries(read);
+    }
+}

@@ -1,0 +1,67 @@
+module quickstart;
+
+import "pkg/redb/src/redb" take Redb, Table, Bound, Text, Int64, Bytes, RedbError;
+import "fs/temp" take TemporaryDirectory;
+import "encoding/utf" take Utf8Encoded, Utf8Decoded;
+import "async/atomic" take Atomic;
+import "io/stdout" take Stdout;
+
+// Writes a few typed entries, reopens the file, reads them back and walks a
+// key range. The file lives in a temporary directory.
+
+async main() is int {
+    let out = Stdout();
+    let scratch = TemporaryDirectory(prefix: "quickstart-");
+    let path = scratch.path().child("app.redb").string();
+    let users = Table(name: "users", keys: Text(), values: Bytes());
+    let scores = Table(name: "scores", keys: Int64(), values: Text());
+
+    // One write transaction: nothing is visible until commit().
+    let db = await Redb(path: path).open();
+    let txn = await db.write();
+    await users.put(txn, "ada", Utf8Encoded("Ada Lovelace").bytes());
+    await users.put(txn, "empty", []);
+    let names is %int:string = [3: "three", 1: "one", 4: "four", -1: "minus one", 5: "five"];
+    for names.keys() -> score {
+        await scores.put(txn, score, names[score]);
+    }
+    await txn.commit();
+    await db.close();
+
+    // Reopened, everything committed is there; an empty value is not a miss.
+    let again = await Redb(path: path).open();
+    let read = await again.read();
+    match await users.get(read, "ada") {
+        case Maybe.some(value): out.writeln("ada: ", Utf8Decoded(value).string());
+        case Maybe.none: out.writeln("ada: missing");
+    }
+    out.writeln("empty: ", (await users.get(read, "empty")) == Maybe.some(@byte()));
+    out.writeln("nobody: ", (await users.get(read, "nobody")) == Maybe<@byte>.none);
+    out.writeln("scores: ", (await scores.count(read)).string());
+
+    // A key range in key order, read in batches; leaving early is fine.
+    let seen = Atomic("");
+    for await scores.range(txn: read, start: Bound.included(0), end: Bound.excluded(5)) -> entry {
+        seen.replace(seen.value() + " " + entry.key().string() + "=" + entry.value());
+    }
+    out.writeln("range [0, 5):", seen.value());
+
+    // A write transaction that is not committed leaves nothing behind.
+    let dropped = await again.write();
+    await scores.put(dropped, 99, "never");
+    await dropped.abort();
+    out.writeln("after abort: ", (await scores.get(await again.read(), 99)) == Maybe<string>.none);
+
+    // Typed errors: a table keeps the types it was created with.
+    let wrong = Table(name: "scores", keys: Text(), values: Text());
+    let refused = try {
+        await wrong.get(read, "1");
+        "read";
+    }
+    catch RedbError.type_mismatch(_message) {
+        "RedbError.type_mismatch";
+    };
+    out.writeln("wrong types: ", refused);
+    await again.close();
+    0;
+}

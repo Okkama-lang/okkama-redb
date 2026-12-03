@@ -1,0 +1,69 @@
+module suite/crash;
+
+import "src/redb" take Redb, Table, Int64, Bytes, Text, RedbError;
+import "fs/temp" take TemporaryDirectory;
+import "fs/path" take Path;
+import "fs/directory" take Directory;
+import "os/command" take Command;
+import "os/environment" take Environment;
+import "os/process" take Process, Signal, ExitKind;
+import "async/atomic" take Atomic;
+
+// Crash consistency from Okkama: a child okkama process
+// (tests/support/writer.ok) commits transactions in a loop and prints each
+// commit once commit() returned; this suite kills it with SIGKILL mid-write,
+// reopens the file (redb repairs it) and checks that every reported commit
+// is there whole and no transaction is there in part.
+//
+// REDB_EXT names the native library, REDB_CRASH_WRITER the writer program
+// (tests/support/writer.ok by default); okkama is looked up on PATH.
+
+async test "a killed writer loses no reported commit and leaves no partial one" {
+    let env = Environment();
+    let scratch = TemporaryDirectory(prefix: "okkama-redb-crash-");
+    let path = scratch.path().child("crash.redb").string();
+    let writer = env.maybe("REDB_CRASH_WRITER").text() else "tests/support/writer.ok";
+    let child = Process(
+        command: Command(
+            program: Path("okkama"),
+            environment: env.addition("REDB_CRASH_DB", path),
+            directory: Directory(path: Path(".")),
+            arguments: ["run", "--ext", env.text("REDB_EXT"), writer]
+        )
+    );
+    let acknowledged = Atomic(0);
+    for await child.streams().output().lines() -> line {
+        if line.starts_with("committed ") {
+            acknowledged.replace(acknowledged.value() + 1);
+        }
+        last if acknowledged.value() >= 25;
+    }
+    child.signal(Signal.kill);
+    let exit = await child.exit();
+    test.is(exit::Status::kind == ExitKind.killed, true);
+    test.ok(acknowledged.value() >= 25);
+
+    let db = await Redb(path: path).open();
+    let rows = Table(name: "rows", keys: Int64(), values: Bytes());
+    let meta = Table(name: "meta", keys: Text(), values: Int64());
+    let read = await db.read();
+    let final = await meta.get(read, "last") else throw RedbError.failed("test", "no last commit");
+    test.ok(final >= acknowledged.value());
+    for 1..(final + 3) -> txn_no {
+        for 0..20 -> j {
+            let value = await rows.get(read, txn_no * 100 + j);
+            if txn_no <= final {
+                test.is(value, Maybe.some((0..2048).map() -> _ {
+                    byte(txn_no % 251);
+                }));
+            }
+            else {
+                test.is(value, Maybe<@byte>.none);
+            }
+        }
+    }
+    test.is(await rows.count(read), final * 20);
+    await read.close();
+    test.is(await db.check_integrity(), true);
+    await db.close();
+}
