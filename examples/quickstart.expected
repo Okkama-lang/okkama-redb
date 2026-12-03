@@ -1,0 +1,7 @@
+ada: Ada Lovelace
+empty: true
+nobody: true
+scores: 5
+range [0, 5): 1=one 3=three 4=four
+after abort: true
+wrong types: RedbError.type_mismatch

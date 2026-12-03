@@ -1,0 +1,224 @@
+module suite/transactions;
+
+import "src/redb" take Redb, Table, Bytes, Text, Int64, RedbError, Durability, Outcome;
+import "fs/temp" take TemporaryDirectory;
+import "encoding/utf" take Utf8Encoded;
+
+// Typed tables, commit and abort, isolation, persistence across close and
+// reopen, through the native extension, on files in a temporary directory.
+
+// A scratch directory and the database file paths in it.
+object Scratch {
+    has dir is TemporaryDirectory;
+
+    // A fresh directory.
+    Scratch() {
+        dir = TemporaryDirectory(prefix: "okkama-redb-");
+    }
+
+    // The path of a file named name in it.
+    file(name is string) is string {
+        dir.path().child(name).string();
+    }
+}
+
+async test "a typed write survives close and reopen" {
+    let scratch = Scratch();
+    let path = scratch.file("reopen.redb");
+    let names = Table(name: "names", keys: Text(), values: Bytes());
+    let scores = Table(name: "scores", keys: Int64(), values: Int64());
+    let notes = Table(name: "notes", keys: Bytes(), values: Text());
+    let db = await Redb(path: path).open();
+    let txn = await db.write();
+    test.is(await names.put(txn, "ada", Utf8Encoded("Ada Lovelace").bytes()), false);
+    test.is(await names.put(txn, "ada", [byte(1), byte(2)]), true);
+    await scores.put(txn, -9223372036854775808, 9223372036854775807);
+    await notes.put(txn, [byte(0), byte(255)], "caf\u{e9}");
+    await txn.commit();
+    test.is(txn.outcome(), Outcome.committed);
+    test.is(await db.close(), true);
+    test.is(db.closed(), true);
+
+    let again = await Redb(path: path, create: false).open();
+    let read = await again.read();
+    test.is(await names.get(read, "ada"), Maybe.some([byte(1), byte(2)]));
+    test.is(await scores.get(read, -9223372036854775808), Maybe.some(9223372036854775807));
+    test.is(await notes.get(read, [byte(0), byte(255)]), Maybe.some("caf\u{e9}"));
+    test.is(await read.tables(), ["names", "notes", "scores"]);
+    test.is(await names.count(read), 1);
+    await again.close();
+}
+
+async test "an empty value is a value, a missing one is none" {
+    let scratch = Scratch();
+    let db = await Redb(path: scratch.file("empty.redb")).open();
+    let blobs = Table(name: "blobs", keys: Bytes(), values: Bytes());
+    let texts = Table(name: "texts", keys: Text(), values: Text());
+    let txn = await db.write();
+    await blobs.put(txn, [], []);
+    await texts.put(txn, "blank", "");
+    await txn.commit();
+    let read = await db.read();
+    test.is(await blobs.get(read, []), Maybe.some(@byte()));
+    test.is(await blobs.get(read, [byte(1)]), Maybe<@byte>.none);
+    test.is(await texts.get(read, "blank"), Maybe.some(""));
+    test.is(await texts.get(read, "other"), Maybe<string>.none);
+    let never = Table(name: "never_made", keys: Int64(), values: Int64());
+    test.is(await never.get(read, 1), Maybe<int>.none);
+    test.is(await never.count(read), 0);
+    await db.close();
+}
+
+async test "abort, an error and the end of a scope roll back" {
+    let scratch = Scratch();
+    let db = await Redb(path: scratch.file("rollback.redb")).open();
+    let t = Table(name: "t", keys: Text(), values: Int64());
+    let first = await db.write();
+    await t.put(first, "kept", 1);
+    await first.commit();
+
+    let aborted = await db.write();
+    await t.put(aborted, "aborted", 2);
+    test.is(await t.delete(aborted, "kept"), true);
+    test.is(await t.get(aborted, "aborted"), Maybe.some(2));
+    await aborted.abort();
+    test.is(aborted.outcome(), Outcome.aborted);
+    test.is(
+        test.throws(RedbError) {
+            await t.put(aborted, "late", 3);
+        },
+        RedbError.ended
+    );
+    test.is(
+        test.throws(RedbError) {
+            await aborted.commit();
+        },
+        RedbError.ended
+    );
+
+    // An error ends the scope that owns the transaction: it is released and
+    // aborted, so the writer slot is free again at once.
+    test.is(db.transactions(), 2);
+    let failed = try {
+        let inner = await db.write();
+        await t.put(inner, "failed", 4);
+        if inner.outcome() == Outcome.open {
+            throw RedbError.invalid_argument("the program changed its mind");
+        }
+        "committed";
+    }
+    catch e is RedbError {
+        "rolled back";
+    };
+    test.is(failed, "rolled back");
+    test.is(db.transactions(), 2);
+
+    let read = await db.read();
+    test.is(await t.get(read, "kept"), Maybe.some(1));
+    test.is(await t.get(read, "aborted"), Maybe<int>.none);
+    test.is(await t.get(read, "failed"), Maybe<int>.none);
+    await read.close();
+    // Closed, but released only at the end of its scope.
+    test.is(db.transactions(), 3);
+    test.is(
+        test.throws(RedbError) {
+            await t.get(read, "kept");
+        },
+        RedbError.ended
+    );
+    await db.close();
+}
+
+async test "readers keep their snapshot while one writer works" {
+    let scratch = Scratch();
+    let db = await Redb(path: scratch.file("mvcc.redb")).open();
+    let t = Table(name: "t", keys: Int64(), values: Text());
+    let setup = await db.write();
+    await t.put(setup, 1, "one");
+    await setup.commit();
+
+    let before = await db.read();
+    let writer = await db.write();
+    await t.put(writer, 1, "uno");
+    await t.put(writer, 2, "dos");
+    let during = await db.read();
+    test.is(await t.get(during, 1), Maybe.some("one"));
+    await writer.commit();
+    let after = await db.read();
+    test.is(await t.get(before, 1), Maybe.some("one"));
+    test.is(await t.get(before, 2), Maybe<string>.none);
+    test.is(await t.get(after, 1), Maybe.some("uno"));
+    test.is(await t.count(after), 2);
+    await db.close();
+}
+
+async test "a table keeps its types" {
+    let scratch = Scratch();
+    let db = await Redb(path: scratch.file("types.redb")).open();
+    let txn = await db.write();
+    await Table(name: "t", keys: Text(), values: Int64()).put(txn, "a", 1);
+    await txn.commit();
+    let wrong = Table(name: "t", keys: Text(), values: Text());
+    let read = await db.read();
+    let refused = try {
+        await wrong.get(read, "a");
+        "read";
+    }
+    catch RedbError.type_mismatch(_message) {
+        "type_mismatch";
+    };
+    test.is(refused, "type_mismatch");
+    await db.close();
+}
+
+async test "durabilities: none is visible at once, two_phase is durable" {
+    let scratch = Scratch();
+    let path = scratch.file("durability.redb");
+    let db = await Redb(path: path).open();
+    let t = Table(name: "t", keys: Text(), values: Text());
+    let quick = await db.write(Durability.none);
+    await t.put(quick, "quick", "visible");
+    await quick.commit();
+    test.is(await t.get(await db.read(), "quick"), Maybe.some("visible"));
+    let careful = await db.write(Durability.two_phase);
+    await t.put(careful, "careful", "durable");
+    await careful.commit();
+    await db.close();
+    let again = await Redb(path: path).open();
+    let read = await again.read();
+    test.is(await t.get(read, "quick"), Maybe.some("visible"));
+    test.is(await t.get(read, "careful"), Maybe.some("durable"));
+    await again.close();
+}
+
+async test "deleting keys and tables" {
+    let scratch = Scratch();
+    let db = await Redb(path: scratch.file("delete.redb")).open();
+    let t = Table(name: "t", keys: Int64(), values: Bytes());
+    let txn = await db.write();
+    await t.put(txn, 7, [byte(7)]);
+    test.is(await t.delete(txn, 7), true);
+    test.is(await t.delete(txn, 7), false);
+    await t.put(txn, 8, [byte(8)]);
+    test.is(await txn.tables(), ["t"]);
+    test.is(await t.delete_table(txn), true);
+    test.is(await t.delete_table(txn), false);
+    await txn.commit();
+    test.is(await (await db.read()).tables(), @string());
+    await db.close();
+}
+
+async test "Int64 keys outside 64 bits are refused before the file is touched" {
+    let scratch = Scratch();
+    let db = await Redb(path: scratch.file("range.redb")).open();
+    let t = Table(name: "t", keys: Int64(), values: Int64());
+    let txn = await db.write();
+    test.is(
+        test.throws(RedbError) {
+            await t.put(txn, 9223372036854775808, 0);
+        },
+        RedbError.invalid_argument("an Int64 key or value must fit in 64 bits")
+    );
+    await txn.commit();
+    await db.close();
+}
