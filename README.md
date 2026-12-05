@@ -18,7 +18,7 @@ License: MIT OR Apache-2.0, at your option; see [License](#license).
 | Component | Version | Notes |
 |---|---|---|
 | Okkama / Blade | 0.7.3 (released archives, sha256 checked) | `blade build/run` with `[native]`, `okkama run --ext` |
-| Okkama Rust SDK | `okkama-ext` 0.1.0, ABI 1 (SDK 0.7.4: Okkama `release/074`) | **not published yet**, see [Install](#install) |
+| Okkama Rust SDK | `okkama-ext` 0.1.0, ABI 1, MIT OR Apache-2.0 (SDK 0.7.4: Okkama `cef6eed4c` on `release/074`, not public yet; earlier runs on 183536218) | **not published yet**, see [Install](#install) |
 | Rust | 1.97 or later (edition 2024) | builds the extension through Blade |
 | `redb` crate | 5.0.1 (pinned, MIT or Apache-2.0) | file format of redb 5.x; files of redb 4 or older are `upgrade_required` |
 
@@ -364,9 +364,12 @@ token, no secrets ([runs](https://github.com/Okkama-lang/okkama-redb/actions/wor
   `scripts/check.sh`.
 - **core** (Ubuntu 24.04, x86_64, and macOS arm64): `rustfmt --check` (core and native glue),
   clippy `-D warnings`, `--locked` build, unit, file and crash tests.
-- **sdk**: picks where the Rust SDK comes from: the public Okkama commit `OKKAMA_SDK_COMMIT` in the
-  workflow (HEAD of `release/074`, the SDK 0.7.4 candidate) or the `sdk_candidate` input of a
-  manual run; crates.io once `okkama-ext` 0.1.0 is published there.
+- **sdk**: picks where the Rust SDK comes from: the Okkama commit `OKKAMA_SDK_COMMIT` with the
+  sha256 of its three crates `OKKAMA_SDK_CRATE_SHA256` in the workflow (`cef6eed4c`, the SDK under
+  MIT OR Apache-2.0 on `release/074`; not public yet, so the extension job cannot fetch it until it
+  is), or both inputs `sdk_candidate` and `sdk_crate_sha256` of a manual run; crates.io once
+  `okkama-ext` 0.1.0 is published there. A commit without the sha256 of all three crates, or sha256
+  without a commit, fails.
 - **extension** (native Linux x86_64 and macOS arm64 runners, `uname -m` checked): sparse checkout
   of that Okkama commit, `scripts/sdk-candidate.sh` with the expected `.crate` sha256
   (`OKKAMA_SDK_CRATE_SHA256`, what `tools/sdk/check.py` prints; any other bytes fail the job), then
@@ -423,7 +426,7 @@ any additional terms or conditions.
 
 The native library is built from `native/` and `core/` together with the Rust crates pinned in
 `native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
-distributes a built library has to follow them too. At the SDK revision this package currently
-builds against, the SDK crates (`okkama-ext`, `okkama-ext-abi`, `okkama-ext-macros`) are
-GPL-3.0-only; a distributed library that links them may have to meet GPL-3.0 terms until it is
-built against an SDK under MIT OR Apache-2.0.
+distributes a built library has to follow them too. The SDK crates (`okkama-ext`,
+`okkama-ext-abi`, `okkama-ext-macros`) are MIT OR Apache-2.0 from the SDK revision this package
+pins (Okkama `cef6eed4c`, #1238) on; SDK revisions before it, such as 183536218, were
+GPL-3.0-only.
