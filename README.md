@@ -391,7 +391,7 @@ Found while building this package (released Okkama 0.7.2, SDK `fix/1257-blocking
 - [#1238](https://github.com/Okkama-lang/okkama/issues/1238) (SDK, known): unpublished; CI and
   local runs build against the SDK packed from a public Okkama commit (see Install).
 
-SDK 0.7.4 (Okkama `release/074`, 9b0bcf240) needed no change to the extension: it uses only
+SDK 0.7.4 (Okkama `release/074`, 9b0bcf240 and 183536218) needed no change to the extension: it uses only
 `extension!`, `#[native]`, `#[state(shared)]`, `Shared<T>`, `Failure` and `Cancel` from the crate
 root. `Taken<T>` (#1290) is not needed: no native function takes a value out of a source (a cursor
 keeps no position, see [Cursors and memory](#cursors-and-memory)).
