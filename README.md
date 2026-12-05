@@ -329,6 +329,7 @@ native/               the cdylib: SDK glue over core
 core/                 redb logic, no SDK; tests/db.rs (files), tests/crash.rs (SIGKILL)
 tests/*.ok            Okkama suites through the extension; tests/support/writer.ok is crash.ok's child
 examples/quickstart.* the README quickstart and its output
+docs/verification.md  what ran where, on which SDK candidate, with which results
 scripts/              check.sh, okkama-tests.sh, install-okkama.sh,
                       sdk-candidate.sh + sdk-directory.py (the SDK as a Cargo directory source)
 ```
