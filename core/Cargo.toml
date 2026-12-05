@@ -3,6 +3,7 @@ name = "okkama-redb-core"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
+license = "MIT OR Apache-2.0"
 publish = false
 description = "redb session logic for the okkama-redb package: databases, typed tables, transactions, cursors and error classification. No Okkama SDK code."
 
