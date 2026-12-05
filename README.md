@@ -11,15 +11,14 @@ crash-safe commits.
 Status: 0.1.0, work in progress on branch `work/redb-package`. Not released, not tagged, not
 published to any registry.
 
-License: not chosen yet. The owner has not picked a license for this repository; until he does, no
-license is granted. Do not add one without his decision.
+License: MIT OR Apache-2.0, at your option; see [License](#license).
 
 ## Requirements and compatibility
 
 | Component | Version | Notes |
 |---|---|---|
 | Okkama / Blade | 0.7.3 (released archives, sha256 checked) | `blade build/run` with `[native]`, `okkama run --ext` |
-| Okkama Rust SDK | `okkama-ext` 0.1.0, ABI 1 (SDK 0.7.4: Okkama `release/074`) | **not published yet**, see [Install](#install) |
+| Okkama Rust SDK | `okkama-ext` 0.1.0, ABI 1, MIT OR Apache-2.0 (SDK 0.7.4: Okkama `31325422a`, PR #1342 into `release/074`; earlier runs on 183536218) | **not published yet**, see [Install](#install) |
 | Rust | 1.97 or later (edition 2024) | builds the extension through Blade |
 | `redb` crate | 5.0.1 (pinned, MIT or Apache-2.0) | file format of redb 5.x; files of redb 4 or older are `upgrade_required` |
 
@@ -365,9 +364,12 @@ token, no secrets ([runs](https://github.com/Okkama-lang/okkama-redb/actions/wor
   `scripts/check.sh`.
 - **core** (Ubuntu 24.04, x86_64, and macOS arm64): `rustfmt --check` (core and native glue),
   clippy `-D warnings`, `--locked` build, unit, file and crash tests.
-- **sdk**: picks where the Rust SDK comes from: the public Okkama commit `OKKAMA_SDK_COMMIT` in the
-  workflow (HEAD of `release/074`, the SDK 0.7.4 candidate) or the `sdk_candidate` input of a
-  manual run; crates.io once `okkama-ext` 0.1.0 is published there.
+- **sdk**: picks where the Rust SDK comes from: the Okkama commit `OKKAMA_SDK_COMMIT` with the
+  sha256 of its three crates `OKKAMA_SDK_CRATE_SHA256` in the workflow (`31325422a`, the SDK under
+  MIT OR Apache-2.0, Okkama PR #1342 into `release/074`), or both inputs `sdk_candidate` and
+  `sdk_crate_sha256` of a manual run; crates.io once
+  `okkama-ext` 0.1.0 is published there. A commit without the sha256 of all three crates, or sha256
+  without a commit, fails.
 - **extension** (native Linux x86_64 and macOS arm64 runners, `uname -m` checked): sparse checkout
   of that Okkama commit, `scripts/sdk-candidate.sh` with the expected `.crate` sha256
   (`OKKAMA_SDK_CRATE_SHA256`, what `tools/sdk/check.py` prints; any other bytes fail the job), then
@@ -407,3 +409,24 @@ keeps no position, see [Cursors and memory](#cursors-and-memory)).
   with `OKKAMA_EXT_CHECK=1`. Also in CI (`extension` job).
 - **Linux x86_64**: the same end to end in CI on a native x86_64 runner (Ubuntu 24.04), plus the
   Okkama checks and the Rust core (crash tests included).
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+this package by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.
+
+The native library is built from `native/` and `core/` together with the Rust crates pinned in
+`native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
+distributes a built library has to follow them too. The SDK crates (`okkama-ext`,
+`okkama-ext-abi`, `okkama-ext-macros`) are MIT OR Apache-2.0 from the SDK revision this package
+pins (Okkama `31325422a`, #1238) on; SDK revisions before it, such as 183536218, were
+GPL-3.0-only.
