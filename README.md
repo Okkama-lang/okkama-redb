@@ -18,15 +18,15 @@ license is granted. Do not add one without his decision.
 
 | Component | Version | Notes |
 |---|---|---|
-| Okkama / Blade | 0.7.2 (released archives, sha256 checked) | `blade build/run` with `[native]`, `okkama run --ext` |
-| Okkama Rust SDK | `okkama-ext` 0.1.0, ABI 1, with the cancellation flag of Okkama #1257 | **not published yet**, see [Install](#install) |
+| Okkama / Blade | 0.7.3 (released archives, sha256 checked) | `blade build/run` with `[native]`, `okkama run --ext` |
+| Okkama Rust SDK | `okkama-ext` 0.1.0, ABI 1 (SDK 0.7.4: Okkama `release/074`) | **not published yet**, see [Install](#install) |
 | Rust | 1.97 or later (edition 2024) | builds the extension through Blade |
 | `redb` crate | 5.0.1 (pinned, MIT or Apache-2.0) | file format of redb 5.x; files of redb 4 or older are `upgrade_required` |
 
 | Platform | Okkama side (check, module tests, Blade sync) | Rust core (unit, file and crash tests) | Extension, `blade build/run`, Okkama suites |
 |---|---|---|---|
-| macOS arm64 | verified locally | verified locally | verified locally |
-| Linux x86_64 | CI | CI | **blocked in CI** by the unpublished SDK (see [CI](#ci)) |
+| macOS arm64 | CI, verified locally | CI, verified locally | CI (SDK 0.7.4 candidate), verified locally |
+| Linux x86_64 | CI | CI | CI on a native x86_64 runner (SDK 0.7.4 candidate) |
 
 ## Install
 
@@ -44,18 +44,24 @@ allow = ["redb"]
 `blade sync` installs it into `pkg/redb`; `blade build` compiles the extension with
 `cargo build --release --locked` (a Rust toolchain is required) and `blade run` loads it.
 
-**Until the SDK is published.** `native/Cargo.toml` asks for `okkama-ext = "0.1.0"` as it will be on
-crates.io. Point Cargo at an SDK copy in your project's `.cargo/config.toml` (outside this
-repository; nothing here refers to a local path):
+**Until the SDK is published.** `native/Cargo.toml` asks for `okkama-ext = "0.1.0"` from crates.io,
+and `native/Cargo.lock` records the three SDK crates as crates.io packages, so nothing changes here
+once the SDK is published. Until then, pack the SDK from an Okkama checkout and let Cargo take
+crates.io from a local directory:
 
-```toml
-[patch.crates-io]
-okkama-ext = { path = "/path/to/okkama/okkama-rs/crates/okkama-ext" }
+```sh
+# OKKAMA = a checkout of Okkama at the SDK commit (release/074 for SDK 0.7.4)
+scripts/sdk-candidate.sh "$OKKAMA" /tmp/okkama-sdk
+mkdir -p .cargo && cp /tmp/okkama-sdk/config.toml .cargo/config.toml   # in your project
 ```
 
-The SDK must have the `cancel: &Cancel` parameter of `#[native(blocking)]` (Okkama #1257).
-`native/Cargo.lock` records the SDK as such a patched path today; once the SDK resolves from
-crates.io the lock must be refreshed once.
+`scripts/sdk-candidate.sh` runs the packaging stage of Okkama's own `tools/sdk/check.py` (`git
+archive` of `okkama-rs`, `cargo package` of `okkama-ext`, `okkama-ext-abi` and
+`okkama-ext-macros`), so the `.crate` files are byte for byte the ones a release publishes; extra
+`NAME-VERSION.crate=SHA256` arguments make it fail on any other bytes. It then fills a Cargo
+directory source with those three crates and every crates.io package of `native/Cargo.lock`
+(downloaded and checked against the lock's checksums). The generated `config.toml` replaces
+crates.io with that directory; `blade build` then runs `cargo build --release --locked` unchanged.
 
 ## Quickstart
 
@@ -323,7 +329,8 @@ native/               the cdylib: SDK glue over core
 core/                 redb logic, no SDK; tests/db.rs (files), tests/crash.rs (SIGKILL)
 tests/*.ok            Okkama suites through the extension; tests/support/writer.ok is crash.ok's child
 examples/quickstart.* the README quickstart and its output
-scripts/              check.sh, okkama-tests.sh, install-okkama.sh
+scripts/              check.sh, okkama-tests.sh, install-okkama.sh,
+                      sdk-candidate.sh + sdk-directory.py (the SDK as a Cargo directory source)
 ```
 
 ## Tests
@@ -336,25 +343,37 @@ scripts/check.sh
 # Rust core: unit tests, file tests, crash tests (each kills a child process)
 cargo test --locked --manifest-path core/Cargo.toml
 
-# End to end: a clean Blade project with this repository copied as pkg/redb;
-# blade sync, blade build, blade run (quickstart, output compared), then every
-# tests/*.ok suite through the extension. okkama and blade 0.7.2 on PATH.
-OKKAMA_EXT_SDK=/path/to/okkama-ext scripts/okkama-tests.sh
+# End to end: `blade new`, this repository copied as pkg/redb; blade sync,
+# blade build (--locked), blade run (quickstart, output compared), --no-native
+# refuses, then every tests/*.ok suite through the extension. okkama and blade
+# 0.7.3 on PATH; the SDK packed as in Install.
+scripts/sdk-candidate.sh "$OKKAMA" /tmp/okkama-sdk
+OKKAMA_SDK_CANDIDATE=/tmp/okkama-sdk scripts/okkama-tests.sh
+OKKAMA_SDK_CANDIDATE=/tmp/okkama-sdk OKKAMA_EXT_CHECK=1 scripts/okkama-tests.sh   # checked ABI views
 ```
+
+CI runs the end-to-end script as an independent consumer: `env -i` with an empty `HOME`,
+`CARGO_HOME` and `TMPDIR`, only the released Okkama and the Rust toolchain on `PATH`.
 
 ## CI
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml), on pushes and pull requests, read-only
 token, no secrets ([runs](https://github.com/Okkama-lang/okkama-redb/actions/workflows/ci.yml)):
 
-- **okkama** (Ubuntu 24.04, x86_64): installs released Okkama 0.7.2 (checksum verified) and runs
+- **okkama** (Ubuntu 24.04, x86_64): installs released Okkama 0.7.3 (checksum verified) and runs
   `scripts/check.sh`.
 - **core** (Ubuntu 24.04, x86_64, and macOS arm64): `rustfmt --check` (core and native glue),
   clippy `-D warnings`, `--locked` build, unit, file and crash tests.
-- **extension**: builds the native extension, then `blade build`/`blade run` and the Okkama suites
-  in a clean project. **Blocked** by Okkama #1238: it needs `okkama-ext`, which is neither published
-  nor vendored here, so the job fails with that reason (never green) until the SDK is reachable
-  (repository variable `OKKAMA_EXT_SDK` = `git=URL,rev=REV`).
+- **sdk**: picks where the Rust SDK comes from: the public Okkama commit `OKKAMA_SDK_COMMIT` in the
+  workflow (HEAD of `release/074`, the SDK 0.7.4 candidate) or the `sdk_candidate` input of a
+  manual run; crates.io once `okkama-ext` 0.1.0 is published there.
+- **extension** (native Linux x86_64 and macOS arm64 runners, `uname -m` checked): sparse checkout
+  of that Okkama commit, `scripts/sdk-candidate.sh` with the expected `.crate` sha256
+  (`OKKAMA_SDK_CRATE_SHA256`, what `tools/sdk/check.py` prints; any other bytes fail the job), then
+  `scripts/okkama-tests.sh` as a clean consumer under `env -i` (empty `HOME` and `CARGO_HOME`),
+  once plain and once with `OKKAMA_EXT_CHECK=1`; then `okkama ext declare` of the built library
+  must match `src/native.ok` and the build must leave `native/Cargo.lock` unchanged. With no
+  candidate and no published SDK the job fails with `BLOCKED` (never green).
 
 ## Findings
 
@@ -369,15 +388,21 @@ Found while building this package (released Okkama 0.7.2, SDK `fix/1257-blocking
 - [#1290](https://github.com/Okkama-lang/okkama/issues/1290) (SDK, known): results discarded after a
   cancellation. Designed around, not hit: cursors resume after the last key the wrapper received,
   an unreturned transaction is dropped (aborted), and a commit's outcome stays readable.
-- [#1238](https://github.com/Okkama-lang/okkama/issues/1238) (SDK, known): unpublished, so the
-  extension job of CI is blocked.
+- [#1238](https://github.com/Okkama-lang/okkama/issues/1238) (SDK, known): unpublished; CI and
+  local runs build against the SDK packed from a public Okkama commit (see Install).
+
+SDK 0.7.4 (Okkama `release/074`, 9b0bcf240) needed no change to the extension: it uses only
+`extension!`, `#[native]`, `#[state(shared)]`, `Shared<T>`, `Failure` and `Cancel` from the crate
+root. `Taken<T>` (#1290) is not needed: no native function takes a value out of a source (a cursor
+keeps no position, see [Cursors and memory](#cursors-and-memory)).
 
 ## Platforms
 
-- **macOS arm64**: verified locally end to end with the released 0.7.2 archive (sha256 checked):
-  core unit, file and crash tests; `scripts/check.sh`; `scripts/okkama-tests.sh` (clean project,
-  `blade sync`, `blade build`, `blade run` of the quickstart with identical output, all four
-  Okkama suites, the crash suite killing a second `okkama` process), and the three in-process
-  suites again with `OKKAMA_EXT_CHECK=1`.
-- **Linux x86_64**: the Okkama checks and the Rust core (crash tests included) run in CI on Ubuntu
-  24.04. The extension has not run on Linux: the CI job is blocked as described above.
+- **macOS arm64**: verified locally end to end with the released 0.7.3 archive (sha256 checked) and
+  the SDK 0.7.4 candidate packed by `tools/sdk/check.py`: `scripts/check.sh`;
+  `scripts/okkama-tests.sh` under `env -i` with an empty `HOME` and `CARGO_HOME` (`blade new`,
+  `blade sync`, `blade build`, `blade run` of the quickstart with identical output, `--no-native`
+  refuses, all four Okkama suites, the crash suite killing a second `okkama` process), plain and
+  with `OKKAMA_EXT_CHECK=1`. Also in CI (`extension` job).
+- **Linux x86_64**: the same end to end in CI on a native x86_64 runner (Ubuntu 24.04), plus the
+  Okkama checks and the Rust core (crash tests included).
