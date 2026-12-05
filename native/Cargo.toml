@@ -11,10 +11,12 @@ name = "okkama_redb"
 crate-type = ["cdylib"]
 
 [dependencies]
-# The Rust SDK as it will be published (Okkama #1238; SDK 0.1.0, ABI 1, with
-# the cancellation flag of #1257). It is not on crates.io yet: until it is, the
-# consumer points Cargo at an SDK copy with [patch.crates-io] in a
-# .cargo/config.toml (see README, "Install"). This repository ships no SDK code.
+# The Rust SDK as it will be published (Okkama #1238; SDK 0.1.0, ABI 1). It is
+# not on crates.io yet: until it is, the consumer replaces crates.io with a
+# directory source holding the SDK packed by Okkama's tools/sdk/check.py
+# (scripts/sdk-candidate.sh; see README, "Install"). No path, git or [patch];
+# Cargo.lock records the SDK crates as crates.io packages. This repository
+# ships no SDK code.
 okkama-ext = "0.1.0"
 okkama-redb-core = { path = "../core" }
 
