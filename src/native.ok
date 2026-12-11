@@ -1,0 +1,132 @@
+module redb/native;
+
+// The native surface of okkama-redb (Rust, C ABI 1). Use the wrapper module
+// redb instead: it owns release, encodes keys and values, and maps failures
+// to RedbError.
+//
+// A table is its name and the kinds of its keys and values (0 bytes, 1 int,
+// 2 text); every key and value travels as @byte: an int as 8 bytes
+// big-endian two's complement, text as UTF-8. A range bound is a mode
+// (0 unbounded, 1 included, 2 excluded) and a key.
+
+// One open database file; Database owns its release.
+native object Database;
+
+// A read or write transaction; ReadTransaction or WriteTransaction owns its
+// release. Cursors share it.
+native object Transaction;
+
+// A key range of one transaction, read in batches; Cursor owns its release.
+native object Range;
+
+// Opens (or with create makes) the file at path; cache_bytes 0 keeps redb's
+// default. Cancelled while repairing after a crash: the repair is abandoned.
+native async open(
+    path is string,
+    read_only is bool,
+    create is bool,
+    cache_bytes is int,
+    check_integrity is bool
+) is Database;
+
+// A read transaction: a snapshot of the last commit.
+native async begin_read(db is Database) is Transaction;
+
+// The write transaction (durability 0 immediate, 1 two-phase, 2 none), none while another is alive.
+native async try_begin_write(db is Database, durability is int) is Maybe<Transaction>;
+
+// The value under key, or none.
+native async get(
+    txn is Transaction,
+    table is string,
+    key_kind is int,
+    value_kind is int,
+    key is @byte
+) is Maybe<@byte>;
+
+// Stores value under key; true when it replaced one.
+native async put(
+    txn is Transaction,
+    table is string,
+    key_kind is int,
+    value_kind is int,
+    key is @byte,
+    value is @byte
+) is bool;
+
+// Removes key; true when it was there.
+native async delete(
+    txn is Transaction,
+    table is string,
+    key_kind is int,
+    value_kind is int,
+    key is @byte
+) is bool;
+
+// The number of entries.
+native async count(txn is Transaction, table is string, key_kind is int, value_kind is int) is int;
+
+// Removes the table and its entries; true when it existed.
+native async delete_table(
+    txn is Transaction,
+    table is string,
+    key_kind is int,
+    value_kind is int
+) is bool;
+
+// The table names, sorted.
+native async tables(txn is Transaction) is @string;
+
+// A cursor over table between two bounds; nothing is read yet.
+native range(
+    txn is Transaction,
+    table is string,
+    key_kind is int,
+    value_kind is int,
+    lower_mode is int,
+    lower is @byte,
+    upper_mode is int,
+    upper is @byte,
+    reverse is bool
+) is Range;
+
+// The batch after key after (none at first), flattened key, value, ...; [] at the end.
+native async next(
+    cursor is Range,
+    after is Maybe<@byte>,
+    max_items is int,
+    max_bytes is int
+) is @@byte;
+
+// Commits; runs to its end even when cancelled, outcome() tells how it ended.
+native async commit(txn is Transaction) is void;
+
+// Aborts a write transaction or closes a read one.
+native async end(txn is Transaction) is void;
+
+// 0 open, 1 committed, 2 aborted or closed, 3 rolled back, 4 unknown.
+native outcome(txn is Transaction) is int;
+
+// Whether it is a write transaction.
+native writable(txn is Transaction) is bool;
+
+// Releases the transaction; a live one is aborted once no cursor holds it.
+native release_transaction(txn is Transaction) is void;
+
+// Releases the cursor and its hold on the transaction.
+native release_range(cursor is Range) is void;
+
+// Closes the file; false when a live write transaction keeps it open until it ends.
+native async close(db is Database) is bool;
+
+// Compacts the file; false when there was nothing to compact.
+native async compact(db is Database, maximum is bool) is bool;
+
+// Verifies every page's checksum; false when the file had to be repaired.
+native async check_integrity(db is Database) is bool;
+
+// Live transactions and cursors of this database: [transactions, cursors].
+native handles(db is Database) is @int;
+
+// Releases the database; closes the file if close was not called.
+native release_database(db is Database) is void;

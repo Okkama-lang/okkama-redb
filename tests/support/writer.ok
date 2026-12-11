@@ -1,0 +1,33 @@
+module crash_writer;
+
+import "src/redb" take Redb, Table, Int64, Bytes, Text;
+import "os/environment" take Environment;
+import "io/stdout" take Stdout;
+import "async/atomic" take Atomic;
+
+// The child of tests/crash.ok: commits transactions until it is killed, and
+// prints "committed N" after each commit returned. Transaction N writes keys
+// N * 100 .. N * 100 + 19 (2 KiB values of N % 251) and meta "last" = N.
+// The file is REDB_CRASH_DB.
+
+async main() is int {
+    let db = await Redb(path: Environment().text("REDB_CRASH_DB")).open();
+    let rows = Table(name: "rows", keys: Int64(), values: Bytes());
+    let meta = Table(name: "meta", keys: Text(), values: Int64());
+    let out = Stdout();
+    let n = Atomic(0);
+    loop {
+        n.replace(n.value() + 1);
+        let txn_no = n.value();
+        let value = (0..2048).map() -> _ {
+            byte(txn_no % 251);
+        };
+        let txn = await db.write();
+        for 0..20 -> j {
+            await rows.put(txn, txn_no * 100 + j, value);
+        }
+        await meta.put(txn, "last", txn_no);
+        await txn.commit();
+        out.writeln("committed ", txn_no.string());
+    }
+}

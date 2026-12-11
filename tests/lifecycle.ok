@@ -1,0 +1,358 @@
+module suite/lifecycle;
+
+import "src/redb" take Redb, Database, Table, WriteTransaction, Bytes, Text, Int64, RedbError,
+    Outcome;
+import "fs/temp" take TemporaryDirectory;
+import "async/timeout" take Within, TimedOut;
+import "time/clock" take SystemClock, MonotonicInstant;
+import "time/duration" take Duration;
+import "io/stdout" take Stdout;
+
+// The file's and the transactions' lives: one handle per file, read-only
+// sharing, the writer slot and its timeout, cancellation of waits, of table
+// operations and of commit, close with a live writer, release at scope end.
+
+// A fresh directory.
+object Scratch {
+    has dir is TemporaryDirectory;
+
+    // The directory.
+    Scratch() {
+        dir = TemporaryDirectory(prefix: "okkama-redb-");
+    }
+
+    // A path in it.
+    file(name is string) is string {
+        dir.path().child(name).string();
+    }
+}
+
+// Milliseconds since it was made.
+object Elapsed {
+    has start is MonotonicInstant;
+
+    // From now.
+    Elapsed() {
+        start = SystemClock().monotonic_instant();
+    }
+
+    // Whole milliseconds so far.
+    millis() is int {
+        (SystemClock().monotonic_instant().minus(start).nanoseconds() / 1000000).int();
+    }
+}
+
+// write() as a task of its own, which commits one key at once.
+object Writer {
+    has db is Database;
+    has key is string;
+
+    // A writer of key into db.
+    Writer(:db, :key);
+
+    // Waits for the slot, writes, commits; how it ended.
+    async wrote() is string {
+        let txn = await db.write();
+        await Table(name: "t", keys: Text(), values: Text()).put(txn, key, "written");
+        await txn.commit();
+        "committed";
+    }
+}
+
+async test "one handle per file; read-only handles share it, without a writer" {
+    let scratch = Scratch();
+    let path = scratch.file("lock.redb");
+    let db = await Redb(path: path).open();
+    let txn = await db.write();
+    await Table(name: "t", keys: Text(), values: Text()).put(txn, "k", "v");
+    await txn.commit();
+    let second = try {
+        await Redb(path: path).open();
+        "opened";
+    }
+    catch RedbError.already_open(_message) {
+        "already_open";
+    };
+    test.is(second, "already_open");
+    let reader = try {
+        await Redb(path: path, read_only: true).open();
+        "opened";
+    }
+    catch RedbError.already_open(_message) {
+        "already_open";
+    };
+    test.is(reader, "already_open");
+    await db.close();
+
+    let one = await Redb(path: path, read_only: true).open();
+    let two = await Redb(path: path, read_only: true).open();
+    test.is(
+        await Table(name: "t", keys: Text(), values: Text()).get(await two.read(), "k"),
+        Maybe.some("v")
+    );
+    let refused = try {
+        await one.write();
+        "write";
+    }
+    catch RedbError.read_only(_message) {
+        "read_only";
+    };
+    test.is(refused, "read_only");
+    let writer = try {
+        await Redb(path: path).open();
+        "opened";
+    }
+    catch RedbError.already_open(_message) {
+        "already_open";
+    };
+    test.is(writer, "already_open");
+    await one.close();
+    await two.close();
+
+    let missing = try {
+        await Redb(path: scratch.file("missing.redb"), create: false).open();
+        "opened";
+    }
+    catch RedbError.not_found(_message) {
+        "not_found";
+    };
+    test.is(missing, "not_found");
+}
+
+async test "a released database releases its file" {
+    let scratch = Scratch();
+    let path = scratch.file("scope.redb");
+    let opened = OpenOnce(path: path);
+    test.is(await opened.wrote(), "written");
+    // The Database of wrote() went out of scope without close(): the file is
+    // free again, and what it committed is there.
+    let db = await Redb(path: path).open();
+    test.is(
+        await Table(name: "t", keys: Text(), values: Text()).get(await db.read(), "scoped"),
+        Maybe.some("yes")
+    );
+    await db.close();
+}
+
+// Opens a file, writes and commits, and never closes it.
+object OpenOnce {
+    has path is string;
+
+    // The file at path.
+    OpenOnce(:path);
+
+    // Writes one key; the Database is released when this returns.
+    async wrote() is string {
+        let db = await Redb(path: path).open();
+        let txn = await db.write();
+        await Table(name: "t", keys: Text(), values: Text()).put(txn, "scoped", "yes");
+        await txn.commit();
+        "written";
+    }
+}
+
+async test "one writer: a second waits, then gets the slot; busy after lock_timeout" {
+    let scratch = Scratch();
+    let db = await Redb(
+        path: scratch.file("writer.redb"),
+        lock_timeout: Duration(seconds: rat(3, 10))
+    )
+        .open();
+    let holder = await db.write();
+    let timing = Elapsed();
+    let busy = try {
+        await db.write();
+        "got it";
+    }
+    catch RedbError.busy(_waited) {
+        "busy";
+    };
+    test.is(busy, "busy");
+    test.ok(timing.millis() >= 280 && timing.millis() < 1500);
+
+    let waiting = spawn Writer(db: db, key: "second").wrote();
+    await SystemClock().wait(Duration(seconds: rat(1, 10)));
+    await holder.commit();
+    test.is(await waiting, "committed");
+    await db.close();
+}
+
+async test "a cancelled wait for the writer takes nothing" {
+    let scratch = Scratch();
+    let db = await Redb(
+        path: scratch.file("waitcancel.redb"),
+        lock_timeout: Duration(seconds: 10.rat())
+    )
+        .open();
+    let holder = await db.write();
+    let waiting = spawn Writer(db: db, key: "never").wrote();
+    await SystemClock().wait(Duration(seconds: rat(1, 10)));
+    let timing = Elapsed();
+    waiting.cancel();
+    let cancelled = try {
+        await waiting;
+        "committed";
+    }
+    catch e is Cancelled {
+        "cancelled";
+    };
+    test.is(cancelled, "cancelled");
+    test.ok(timing.millis() < 500);
+    await holder.abort();
+    // The slot is free: the cancelled waiter holds nothing.
+    let following = await Within(
+        origin: db.write(),
+        limit: Duration(seconds: 1.rat()),
+        clock: SystemClock()
+    )
+        .outcome();
+    test.is(
+        await Table(name: "t", keys: Text(), values: Text()).get(following, "never"),
+        Maybe<string>.none
+    );
+    await following.abort();
+    await db.close();
+}
+
+async test "after a cancelled table operation commit refuses, and abort rolls back" {
+    let scratch = Scratch();
+    let db = await Redb(path: scratch.file("indeterminate.redb")).open();
+    let blobs = Table(name: "blobs", keys: Int64(), values: Bytes());
+    let txn = await db.write();
+    await blobs.put(txn, 1, [byte(1)]);
+    let big = (0..8388608).map() -> i {
+        byte(i % 256);
+    };
+    let limited is Within<bool> = Within(
+        origin: blobs.put(txn, 2, big),
+        limit: Duration(seconds: rat(1, 1000)),
+        clock: SystemClock()
+    );
+    let put = try {
+        await limited.outcome();
+        "answered";
+    }
+    catch e is TimedOut {
+        "timed out";
+    };
+    Stdout().writeln("    the 8 MiB put under a 1 ms limit: ", put);
+    if put == "timed out" {
+        test.is(
+            test.throws(RedbError) {
+                await txn.commit();
+            },
+            RedbError.indeterminate
+        );
+        test.is(txn.outcome(), Outcome.open);
+    }
+    await txn.abort();
+    test.is(txn.outcome(), Outcome.aborted);
+    let read = await db.read();
+    test.is(await blobs.get(read, 1), Maybe<@byte>.none);
+    test.is(await blobs.get(read, 2), Maybe<@byte>.none);
+    await db.close();
+}
+
+async test "a cancelled commit runs to its end, and outcome() says so" {
+    let scratch = Scratch();
+    let path = scratch.file("commitcancel.redb");
+    let db = await Redb(path: path).open();
+    let blobs = Table(name: "blobs", keys: Int64(), values: Bytes());
+    let txn = await db.write();
+    let chunk = (0..1048576).map() -> i {
+        byte(i % 251);
+    };
+    for 0..24 -> k {
+        await blobs.put(txn, k, chunk);
+    }
+    // Within needs a value: Committing gives true once commit() returned.
+    let limited is Within<bool> = Within(
+        origin: Committing(txn: txn).done(),
+        limit: Duration(seconds: rat(1, 1000)),
+        clock: SystemClock()
+    );
+    let committing = try {
+        await limited.outcome();
+        "answered";
+    }
+    catch e is TimedOut {
+        "timed out";
+    };
+    Stdout().writeln("    a 24 MiB commit under a 1 ms limit: ", committing);
+    // A commit that started ran to its end before the await settled, so
+    // outcome() is definite: committed, and the data is there. Only a commit
+    // cancelled before it started is still open, with nothing written.
+    let outcome = txn.outcome();
+    Stdout().writeln("    its outcome: ", outcome == Outcome.committed);
+    test.ok(outcome == Outcome.committed || (outcome == Outcome.open && committing == "timed out"));
+    if outcome == Outcome.open {
+        test.is(await blobs.count(await db.read()), 0);
+        await txn.commit();
+    }
+    test.is(txn.outcome(), Outcome.committed);
+    test.is(await blobs.count(await db.read()), 24);
+    await db.close();
+    let again = await Redb(path: path).open();
+    test.is(await blobs.count(await again.read()), 24);
+    await again.close();
+}
+
+async test "close with a live writer: new transactions fail, the writer still commits" {
+    let scratch = Scratch();
+    let path = scratch.file("close.redb");
+    let db = await Redb(path: path).open();
+    let t = Table(name: "t", keys: Text(), values: Text());
+    let txn = await db.write();
+    await t.put(txn, "late", "kept");
+    test.is(await db.close(), false);
+    test.is(db.closed(), true);
+    let refused = try {
+        await db.read();
+        "read";
+    }
+    catch e is RedbError {
+        e.text();
+    };
+    test.is(refused, "RedbError.closed");
+    let reopened = try {
+        await Redb(path: path).open();
+        "opened";
+    }
+    catch RedbError.already_open(_message) {
+        "already_open";
+    };
+    test.is(reopened, "already_open");
+    await txn.commit();
+    test.is(await db.close(), true);
+    let again = await Redb(path: path).open();
+    test.is(await t.get(await again.read(), "late"), Maybe.some("kept"));
+    await again.close();
+}
+
+async test "a writer from another task sees nothing uncommitted" {
+    let scratch = Scratch();
+    let db = await Redb(path: scratch.file("tasks.redb")).open();
+    let tasks = (0..4).map() -> i {
+        spawn Writer(db: db, key: "task" + i.string()).wrote();
+    };
+    for tasks -> task {
+        test.is(await task, "committed");
+    }
+    test.is(await Table(name: "t", keys: Text(), values: Text()).count(await db.read()), 4);
+    test.is(db.transactions(), 0);
+    await db.close();
+}
+
+// commit() as a Future with a value.
+object Committing {
+    has txn is WriteTransaction;
+
+    // Commits txn.
+    Committing(:txn);
+
+    // True once committed.
+    async done() is bool {
+        await txn.commit();
+        true;
+    }
+}

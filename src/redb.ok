@@ -1,0 +1,886 @@
+module redb;
+
+import "native" as rn;
+import "async/atomic" take Atomic;
+import "encoding/utf" take Utf8Encoded, Utf8Decoded, ByteOrder;
+import "encoding/binary" take Binary, IntegerBytes, Signedness;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+
+// An embedded key-value database in one file, over the redb crate: typed
+// tables, read transactions that each see a snapshot, one write transaction
+// at a time with explicit commit and abort, and cursors that read a key range
+// in bounded batches. A thin wrapper over a Rust extension (redb/native).
+//
+//     let db = await Redb(path: "app.redb").open();
+//     let users = Table(name: "users", keys: Text(), values: Bytes());
+//     let txn = await db.write();
+//     await users.put(txn, "ada", Utf8Encoded("Ada Lovelace").bytes());
+//     await txn.commit();
+//     let read = await db.read();
+//     match await users.get(read, "ada") {
+//         case Maybe.some(value): Stdout().writeln(Utf8Decoded(value).string());
+//         case Maybe.none: Stdout().writeln("no ada");
+//     }
+//     await db.close();
+//
+// One process at a time may open a file for writing; a second open, in this
+// process or another, is RedbError.already_open. Several processes may open
+// it read-only at once while no process has it open for writing.
+//
+// Read and write transactions run concurrently: a reader sees the database
+// as it was when the reader began, whatever is committed later. Only one
+// write transaction is alive at a time; write() waits for it up to the
+// database's lock_timeout without holding a thread, then fails busy.
+//
+// A write transaction ends with commit() or abort(). One that goes out of
+// scope, or whose scope ends with an error, is aborted: nothing it wrote
+// remains. Every operation is cancellable (Within, Before, task
+// cancellation) except commit(), which always runs to its end; after a
+// cancelled commit, outcome() says whether it committed. After a cancelled
+// table operation the transaction's content is unknown: commit() refuses it
+// with RedbError.indeterminate, and abort() ends it.
+
+// The longest a write() waits for the writer slot by default.
+const LOCK_TIMEOUT_SECONDS = 5;
+
+// Entries a cursor reads per batch by default.
+const BATCH = 64;
+
+// Bytes of keys and values a cursor reads per batch by default (1 MiB; a
+// batch always holds at least one entry).
+const BATCH_BYTES = 1048576;
+
+// What went wrong. No case carries a key or a value.
+enum RedbError is Error = (
+    // A table name, bound, setting or Int64 value out of range; nothing ran.
+    invalid_argument(message is string),
+    // The file does not exist and the open may not create it.
+    not_found(message is string),
+    // Another handle, in this process or another, has the file open for
+    // writing (or, for a writer, open at all).
+    already_open(message is string),
+    // The database was closed.
+    closed,
+    // The transaction was committed, aborted or closed.
+    ended,
+    // A write to a database opened read-only.
+    read_only(message is string),
+    // The table exists with other key or value types.
+    type_mismatch(message is string),
+    // A transaction or cursor is still alive where none may be (compact,
+    // check_integrity).
+    in_use(message is string),
+    // A key or value larger than redb accepts (about 3 GiB).
+    value_too_large(message is string),
+    // The file is damaged.
+    corrupted(message is string),
+    // The file was written in another redb file format.
+    upgrade_required(message is string),
+    // An input/output error. The database may refuse further writes until it
+    // is reopened.
+    io(message is string),
+    // The commit found the transaction poisoned by an earlier failure and
+    // rolled it back: nothing was committed.
+    poisoned,
+    // The commit failed part way: its changes are in the file entirely or
+    // not at all, and may already be durable. Reopen the database.
+    commit_failed(message is string),
+    // The open was cancelled while it repaired the file after a crash; the
+    // file was left as it was, and the next open repairs it.
+    cancelled,
+    // write() found the writer slot taken for longer than lock_timeout;
+    // waited is how long it waited, in milliseconds.
+    busy(waited is int),
+    // An operation of this write transaction was cancelled, or is still
+    // running, so what the transaction holds is unknown: commit() refuses
+    // it. abort() it.
+    indeterminate,
+    // A native failure this version does not know.
+    failed(code is string, message is string)
+);
+
+// How a write transaction's commit reaches the disk.
+enum Durability = (
+    // Durable when commit() returns: one fsync. The default.
+    immediate,
+    // Durable when commit() returns, in two phases with two fsyncs: proof
+    // against a disk that reorders writes across a crash.
+    two_phase,
+    // Visible to later transactions at once, durable only when a later
+    // immediate or two_phase commit returns; a crash loses it whole, never
+    // in part.
+    none
+);
+
+// How a transaction ended, or that it has not.
+enum Outcome = (
+    // Not ended yet.
+    open,
+    // Committed: visible to later transactions and durable as its
+    // Durability says.
+    committed,
+    // Aborted, or for a read transaction closed: nothing it wrote remains.
+    aborted,
+    // commit() found it poisoned and rolled it back.
+    rolled_back,
+    // commit() failed part way: it is in the file entirely or not at all.
+    unknown
+);
+
+// One end of a key range.
+enum Bound<K> = (
+    // No limit.
+    unbounded,
+    // Up to or from key, with key.
+    included(key is K),
+    // Up to or from key, without key.
+    excluded(key is K)
+);
+
+// How keys or values of type T are stored. A table stores its key and value
+// types with its name; opening it with other types is type_mismatch.
+role Codec<T> {
+    // 0 bytes, 1 int, 2 text: the redb type.
+    kind() is int;
+    // value as the extension receives it.
+    encoded(value is T) is @byte;
+    // A value as the extension returns it.
+    decoded(raw is @byte) is T;
+}
+
+// Byte strings, ordered byte by byte.
+object Bytes does Codec<@byte> {
+    // The codec.
+    Bytes() {}
+
+    // The bytes kind.
+    kind() is int {
+        0;
+    }
+
+    // value as is.
+    encoded(value is @byte) is @byte {
+        value;
+    }
+
+    // raw as is.
+    decoded(raw is @byte) is @byte {
+        raw;
+    }
+}
+
+// Signed 64-bit integers, ordered numerically; an int outside -2^63 .. 2^63
+// - 1 is invalid_argument.
+object Int64 does Codec<int> {
+    // The codec.
+    Int64() {}
+
+    // The int kind.
+    kind() is int {
+        1;
+    }
+
+    // value as 8 bytes, big-endian two's complement.
+    encoded(value is int) is @byte {
+        confirm value >= -9223372036854775808 && value <= 9223372036854775807
+            else throw RedbError.invalid_argument("an Int64 key or value must fit in 64 bits");
+        IntegerBytes(value: value, size: 8, signedness: Signedness.signed, order: ByteOrder.big)
+            .bytes();
+    }
+
+    // 8 bytes back to the int.
+    decoded(raw is @byte) is int {
+        Binary(bytes: raw, order: ByteOrder.big).int(Signedness.signed);
+    }
+}
+
+// Unicode text, stored as UTF-8 and ordered by its UTF-8 bytes.
+object Text does Codec<string> {
+    // The codec.
+    Text() {}
+
+    // The text kind.
+    kind() is int {
+        2;
+    }
+
+    // value as UTF-8.
+    encoded(value is string) is @byte {
+        Utf8Encoded(value).bytes();
+    }
+
+    // UTF-8 back to text (redb returns only what it stored as text).
+    decoded(raw is @byte) is string {
+        Utf8Decoded(raw).string();
+    }
+}
+
+// A redb file and how to open it.
+object Redb {
+    has path is string;
+    has read_only is bool;
+    has create is bool;
+    has cache_bytes is int;
+    has check_integrity is bool;
+    has lock_timeout is Duration;
+
+    // The file at path. read_only opens an existing file for reading only,
+    // shared with other read-only processes. create makes the file when it is
+    // missing. cache_bytes sizes the page cache (0: redb's default).
+    // check_integrity verifies every page at open, so that a damaged file
+    // fails with corrupted rather than being trusted; it reads the whole
+    // file. lock_timeout bounds how long write() waits for the writer slot.
+    Redb(
+        path is string,
+        read_only is bool = false,
+        create is bool = true,
+        cache_bytes is int = 0,
+        check_integrity is bool = false,
+        lock_timeout is Duration = Duration(seconds: LOCK_TIMEOUT_SECONDS.rat())
+    ) {
+        confirm path != "" else throw RedbError.invalid_argument("the path is empty");
+        confirm cache_bytes >= 0
+            else throw RedbError.invalid_argument("cache_bytes must not be negative");
+        confirm lock_timeout::Span::seconds >= 0.rat()
+            else throw RedbError.invalid_argument("lock_timeout must not be negative");
+        self.path = path;
+        self.read_only = read_only;
+        self.create = create;
+        self.cache_bytes = cache_bytes;
+        self.check_integrity = check_integrity;
+        self.lock_timeout = lock_timeout;
+    }
+
+    // Opens the file. After a crash the open first repairs it, which reads
+    // the whole file; a cancelled repair leaves the file as it was
+    // (cancelled). Errors: not_found, already_open, corrupted,
+    // upgrade_required, io.
+    async open() is Database {
+        let state = try {
+            await rn.open(path, read_only, create, cache_bytes, check_integrity);
+        }
+        catch failure is NativeFailure {
+            throw RedbFailure(failure: failure).error();
+        };
+        Database(state: state, lock_timeout: lock_timeout);
+    }
+}
+
+// An open database file. Closing it, or the end of its scope, releases the
+// file.
+object Database {
+    has state is rn.Database;
+    has lock_timeout is Duration;
+    has open is Atomic<bool>;
+
+    // A database over an opened native handle; Redb.open() makes it.
+    Database(state is rn.Database, lock_timeout is Duration) {
+        self.state = state;
+        self.lock_timeout = lock_timeout;
+        open = Atomic(true);
+    }
+
+    // A read transaction: it sees the last commit before it began, and
+    // nothing committed after.
+    async read() is ReadTransaction {
+        let txn = try {
+            await rn.begin_read(state);
+        }
+        catch failure is NativeFailure {
+            throw RedbFailure(failure: failure).error();
+        };
+        ReadTransaction(state: txn);
+    }
+
+    // The write transaction, once no other is alive; busy after
+    // lock_timeout. Waiting holds no thread, and a cancelled wait takes
+    // nothing.
+    async write(durability is Durability = Durability.immediate) is WriteTransaction {
+        let clock = SystemClock();
+        let started = clock.monotonic_instant();
+        let pause = Atomic(1);
+        loop {
+            let found = try {
+                await rn.try_begin_write(state, RedbDurability(durability: durability).code());
+            }
+            catch failure is NativeFailure {
+                throw RedbFailure(failure: failure).error();
+            };
+            match found {
+                case Maybe.some(txn) {
+                    return WriteTransaction(state: txn);
+                }
+                case Maybe.none {}
+            }
+            let waited = clock.monotonic_instant().minus(started);
+            confirm waited < lock_timeout
+                else throw RedbError.busy((waited.nanoseconds() / 1000000).int());
+            await clock.wait(Duration(seconds: rat(pause.value(), 1000)));
+            pause.replace(if pause.value() >= 32: 50 else: pause.value() * 2);
+        }
+    }
+
+    // Closes the file: later transactions fail with closed, and so may
+    // reads of read transactions still alive. A live write transaction keeps
+    // the file open until it ends; then the answer is false. Closing twice
+    // is allowed.
+    async close() is bool {
+        open.replace(false);
+        try {
+            await rn.close(state);
+        }
+        catch failure is NativeFailure {
+            throw RedbFailure(failure: failure).error();
+        }
+    }
+
+    // Whether close() was called.
+    closed() is bool {
+        !open.value();
+    }
+
+    // Compacts the file, moving pages to its start and truncating free
+    // space; maximum also packs partly filled pages. False when there was
+    // nothing to compact. in_use while a transaction or cursor of this
+    // database is alive. Not interruptible.
+    async compact(maximum is bool = false) is bool {
+        try {
+            await rn.compact(state, maximum);
+        }
+        catch failure is NativeFailure {
+            throw RedbFailure(failure: failure).error();
+        }
+    }
+
+    // Verifies the checksum of every page; false when the file had to be
+    // repaired. in_use while a transaction is alive. Reads the whole file.
+    async check_integrity() is bool {
+        try {
+            await rn.check_integrity(state);
+        }
+        catch failure is NativeFailure {
+            throw RedbFailure(failure: failure).error();
+        }
+    }
+
+    // Transactions of this database not yet released.
+    transactions() is int {
+        rn.handles(state)[0];
+    }
+
+    // Cursors of this database not yet released.
+    cursors() is int {
+        rn.handles(state)[1];
+    }
+
+    destroy {
+        rn.release_database(state);
+    }
+}
+
+// A transaction that Table can read through: ReadTransaction or
+// WriteTransaction. The actions below are Table's plumbing, not for
+// programs.
+role Reading {
+    // The native transaction.
+    handle() is rn.Transaction;
+    // Table calls it before each operation.
+    operation_started() is void;
+    // Table calls it after each operation that returned.
+    operation_finished() is void;
+}
+
+// A snapshot of the database, for reading. Released, and its snapshot
+// freed, by close() or at the end of its scope; cursors keep it alive.
+object ReadTransaction does Reading {
+    has state is rn.Transaction;
+
+    // A read transaction over a native one; Database.read() makes it.
+    ReadTransaction(state is rn.Transaction) {
+        self.state = state;
+    }
+
+    // The native transaction.
+    handle() is rn.Transaction {
+        state;
+    }
+
+    // Nothing to track: a read changes nothing.
+    operation_started() is void {}
+
+    // Nothing to track.
+    operation_finished() is void {}
+
+    // The names of the tables in this snapshot, sorted.
+    async tables() is @string {
+        try {
+            await rn.tables(state);
+        }
+        catch failure is NativeFailure {
+            throw RedbFailure(failure: failure).error();
+        }
+    }
+
+    // Ends the transaction now rather than at the end of its scope; later
+    // reads fail with ended.
+    async close() is void {
+        try {
+            await rn.end(state);
+        }
+        catch failure is NativeFailure {
+            throw RedbFailure(failure: failure).error();
+        }
+    }
+
+    destroy {
+        rn.release_transaction(state);
+    }
+}
+
+// The one write transaction. It sees its own writes; nobody else does until
+// commit(). Not committed when its scope ends, it is aborted.
+object WriteTransaction does Reading {
+    has state is rn.Transaction;
+    has running is Atomic<int>;
+
+    // A write transaction over a native one; Database.write() makes it.
+    WriteTransaction(state is rn.Transaction) {
+        self.state = state;
+        running = Atomic(0);
+    }
+
+    // The native transaction.
+    handle() is rn.Transaction {
+        state;
+    }
+
+    // One more operation in flight.
+    operation_started() is void {
+        running.replace(running.value() + 1);
+    }
+
+    // One operation fewer in flight.
+    operation_finished() is void {
+        running.replace(running.value() - 1);
+    }
+
+    // Commits: the writes become visible to later transactions, and durable
+    // as the transaction's Durability says. Runs to its end even when the
+    // caller is cancelled; outcome() then tells how it ended. indeterminate
+    // when a table operation was cancelled or is still running; poisoned
+    // when an earlier failure poisoned the transaction (rolled back);
+    // commit_failed when it failed part way.
+    async commit() is void {
+        confirm running.value() == 0 else throw RedbError.indeterminate;
+        try {
+            await rn.commit(state);
+        }
+        catch failure is NativeFailure {
+            throw RedbFailure(failure: failure).error();
+        }
+    }
+
+    // Rolls back everything the transaction wrote. Aborting an ended
+    // transaction does nothing.
+    async abort() is void {
+        try {
+            await rn.end(state);
+        }
+        catch failure is NativeFailure {
+            throw RedbFailure(failure: failure).error();
+        }
+    }
+
+    // How it ended, or open.
+    outcome() is Outcome {
+        match rn.outcome(state) {
+            case 0: Outcome.open;
+            case 1: Outcome.committed;
+            case 2: Outcome.aborted;
+            case 3: Outcome.rolled_back;
+            case _: Outcome.unknown;
+        }
+    }
+
+    // The names of the tables as this transaction sees them, sorted.
+    async tables() is @string {
+        try {
+            await rn.tables(state);
+        }
+        catch failure is NativeFailure {
+            throw RedbFailure(failure: failure).error();
+        }
+    }
+
+    destroy {
+        rn.release_transaction(state);
+    }
+}
+
+// One entry of a range.
+object Entry<K, V> {
+    has entry_key is K;
+    has entry_value is V;
+
+    // An entry.
+    Entry(key is K, value is V) {
+        entry_key = key;
+        entry_value = value;
+    }
+
+    // The key.
+    key() is K {
+        entry_key;
+    }
+
+    // The value.
+    value() is V {
+        entry_value;
+    }
+}
+
+// A table: its name and the types of its keys and values. Creating the
+// object touches no file; a write transaction creates the table the first
+// time it uses it, and a read transaction sees a table that was never
+// created as empty.
+//
+//     let scores = Table(name: "scores", keys: Text(), values: Int64());
+//     await scores.put(txn, "ada", 36);
+object Table<K, V> {
+    has table_name is string;
+    has keys is Codec<K>;
+    has values is Codec<V>;
+
+    // The table name in the file, not empty, and its key and value codecs.
+    Table(name is string, keys is Codec<K>, values is Codec<V>) {
+        confirm name != "" else throw RedbError.invalid_argument("a table name must not be empty");
+        table_name = name;
+        self.keys = keys;
+        self.values = values;
+    }
+
+    // The table name.
+    name() is string {
+        table_name;
+    }
+
+    // The value under key; none when there is none. An empty value is a
+    // value, not none.
+    async get(txn is Reading, key is K) is Maybe<V> {
+        let raw = keys.encoded(key);
+        txn.operation_started();
+        let found = try {
+            await rn.get(txn.handle(), table_name, keys.kind(), values.kind(), raw);
+        }
+        catch failure is NativeFailure {
+            txn.operation_finished();
+            throw RedbFailure(failure: failure).error();
+        };
+        txn.operation_finished();
+        match found {
+            case Maybe.some(value): Maybe.some(values.decoded(value));
+            case Maybe.none: Maybe<V>.none;
+        }
+    }
+
+    // Stores value under key; true when it replaced a value.
+    async put(txn is WriteTransaction, key is K, value is V) is bool {
+        let raw_key = keys.encoded(key);
+        let raw_value = values.encoded(value);
+        txn.operation_started();
+        let replaced = try {
+            await rn.put(txn.handle(), table_name, keys.kind(), values.kind(), raw_key, raw_value);
+        }
+        catch failure is NativeFailure {
+            txn.operation_finished();
+            throw RedbFailure(failure: failure).error();
+        };
+        txn.operation_finished();
+        replaced;
+    }
+
+    // Removes key; true when it was there.
+    async delete(txn is WriteTransaction, key is K) is bool {
+        let raw = keys.encoded(key);
+        txn.operation_started();
+        let removed = try {
+            await rn.delete(txn.handle(), table_name, keys.kind(), values.kind(), raw);
+        }
+        catch failure is NativeFailure {
+            txn.operation_finished();
+            throw RedbFailure(failure: failure).error();
+        };
+        txn.operation_finished();
+        removed;
+    }
+
+    // The number of entries.
+    async count(txn is Reading) is int {
+        txn.operation_started();
+        let n = try {
+            await rn.count(txn.handle(), table_name, keys.kind(), values.kind());
+        }
+        catch failure is NativeFailure {
+            txn.operation_finished();
+            throw RedbFailure(failure: failure).error();
+        };
+        txn.operation_finished();
+        n;
+    }
+
+    // Removes the table with all its entries; true when it existed.
+    async delete_table(txn is WriteTransaction) is bool {
+        txn.operation_started();
+        let removed = try {
+            await rn.delete_table(txn.handle(), table_name, keys.kind(), values.kind());
+        }
+        catch failure is NativeFailure {
+            txn.operation_finished();
+            throw RedbFailure(failure: failure).error();
+        };
+        txn.operation_finished();
+        removed;
+    }
+
+    // All entries in key order (reverse: backwards), read batch entries and
+    // about batch_bytes at a time.
+    entries(
+        txn is Reading,
+        reverse is bool = false,
+        batch is int = BATCH,
+        batch_bytes is int = BATCH_BYTES
+    ) is Cursor<K, V> {
+        self.opened(txn, 0, [], 0, [], reverse, batch, batch_bytes);
+    }
+
+    // The entries between start and end in key order (reverse: from end
+    // backwards), read batch entries and about batch_bytes at a time. A
+    // range whose start lies after its end is empty.
+    //
+    //     for await scores.range(txn, Bound.included("a"), Bound.excluded("n")) -> entry { … }
+    range(
+        txn is Reading,
+        start is Bound<K>,
+        end is Bound<K>,
+        reverse is bool = false,
+        batch is int = BATCH,
+        batch_bytes is int = BATCH_BYTES
+    ) is Cursor<K, V> {
+        let lower = self.bound(start);
+        let upper = self.bound(end);
+        self.opened(
+            txn,
+            lower[0][0].int(),
+            lower[1],
+            upper[0][0].int(),
+            upper[1],
+            reverse,
+            batch,
+            batch_bytes
+        );
+    }
+
+    // A bound as [[mode], key bytes].
+    hidden bound(edge is Bound<K>) is @@byte {
+        match edge {
+            case Bound.unbounded: [[byte(0)], []];
+            case Bound.included(key): [[byte(1)], keys.encoded(key)];
+            case Bound.excluded(key): [[byte(2)], keys.encoded(key)];
+        }
+    }
+
+    hidden opened(
+        txn is Reading,
+        lower_mode is int,
+        lower is @byte,
+        upper_mode is int,
+        upper is @byte,
+        reverse is bool,
+        batch is int,
+        batch_bytes is int
+    ) is Cursor<K, V> {
+        confirm batch > 0 && batch_bytes > 0
+            else throw RedbError.invalid_argument("batch and batch_bytes must be positive");
+        let state = try {
+            rn.range(
+                txn.handle(),
+                table_name,
+                keys.kind(),
+                values.kind(),
+                lower_mode,
+                lower,
+                upper_mode,
+                upper,
+                reverse
+            );
+        }
+        catch failure is NativeFailure {
+            throw RedbFailure(failure: failure).error();
+        };
+        Cursor(state: state, keys: keys, values: values, batch: batch, batch_bytes: batch_bytes);
+    }
+}
+
+// A key range of one transaction, read in batches: at most one batch is held
+// in memory. `for await` walks it; leaving the loop early, close(), or the
+// end of its scope releases it and its hold on the transaction.
+object Cursor<K, V> {
+    has state is rn.Range;
+    has keys is Codec<K>;
+    has values is Codec<V>;
+    has batch is int;
+    has batch_bytes is int;
+    // The batch being handed out, flattened key, value, ...
+    has buffer is Atomic<@@byte>;
+    has position is Atomic<int>;
+    // The last key received from the extension: the next batch starts after
+    // it, so a batch that never arrived (a cancelled next()) is read again.
+    has after is Atomic<Maybe<@byte>>;
+    has finished is Atomic<bool>;
+    has released is Atomic<bool>;
+
+    // A cursor over a native range; Table.entries() and Table.range() make
+    // it.
+    Cursor(
+        state is rn.Range,
+        keys is Codec<K>,
+        values is Codec<V>,
+        batch is int,
+        batch_bytes is int
+    ) {
+        self.state = state;
+        self.keys = keys;
+        self.values = values;
+        self.batch = batch;
+        self.batch_bytes = batch_bytes;
+        let empty is @@byte = [];
+        buffer = Atomic(empty);
+        position = Atomic(0);
+        after = Atomic(Maybe<@byte>.none);
+        finished = Atomic(false);
+        released = Atomic(false);
+    }
+
+    // The next entry; none after the last.
+    async next() is Maybe<Entry<K, V>> {
+        confirm !released.value() else throw RedbError.ended;
+        if position.value() >= buffer.value().size() {
+            if finished.value() {
+                return Maybe<Entry<K, V>>.none;
+            }
+            let more = try {
+                await rn.next(state, after.value(), batch, batch_bytes);
+            }
+            catch failure is NativeFailure {
+                throw RedbFailure(failure: failure).error();
+            };
+            if more.size() == 0 {
+                finished.replace(true);
+                return Maybe<Entry<K, V>>.none;
+            }
+            after.replace(Maybe.some(more[more.size() - 2]));
+            buffer.replace(more);
+            position.replace(0);
+        }
+        let at = position.value();
+        let held = buffer.value();
+        position.replace(at + 2);
+        Maybe.some(Entry(key: keys.decoded(held[at]), value: values.decoded(held[at + 1])));
+    }
+
+    // Releases the cursor now; later next() calls fail with ended.
+    close() is void {
+        if released.compare_and_replace(expected: false, revised: true) {
+            rn.release_range(state);
+        }
+    }
+
+    destroy {
+        self.close();
+    }
+}
+
+// The Durability as the extension numbers it.
+hidden object RedbDurability {
+    has durability is Durability;
+
+    RedbDurability(:durability);
+
+    code() is int {
+        match durability {
+            case Durability.immediate: 0;
+            case Durability.two_phase: 1;
+            case Durability.none: 2;
+        }
+    }
+}
+
+// A native failure as a RedbError.
+hidden object RedbFailure {
+    has failure is NativeFailure;
+
+    RedbFailure(:failure);
+
+    error() is RedbError {
+        let message = failure.message();
+        match failure.code() {
+            case "invalid_argument", "out_of_range": RedbError.invalid_argument(message);
+            case "not_found": RedbError.not_found(message);
+            case "already_open": RedbError.already_open(message);
+            case "closed", "already_closed": RedbError.closed;
+            case "ended": RedbError.ended;
+            case "read_only": RedbError.read_only(message);
+            case "type_mismatch": RedbError.type_mismatch(message);
+            case "in_use": RedbError.in_use(message);
+            case "value_too_large": RedbError.value_too_large(message);
+            case "corrupted": RedbError.corrupted(message);
+            case "upgrade_required": RedbError.upgrade_required(message);
+            case "io": RedbError.io(message);
+            case "poisoned": RedbError.poisoned;
+            case "commit_failed": RedbError.commit_failed(message);
+            case "cancelled": RedbError.cancelled;
+            case _: RedbError.failed(failure.code(), message);
+        }
+    }
+}
+
+test "codecs round-trip and order" {
+    test.is(Int64().decoded(Int64().encoded(-2)), -2);
+    test.is(
+        Int64().encoded(258),
+        [byte(0), byte(0), byte(0), byte(0), byte(0), byte(0), byte(1), byte(2)]
+    );
+    test.is(Int64().decoded(Int64().encoded(9223372036854775807)), 9223372036854775807);
+    test.is(
+        test.throws(RedbError) {
+            Int64().encoded(9223372036854775808);
+        },
+        RedbError.invalid_argument("an Int64 key or value must fit in 64 bits")
+    );
+    test.is(Text().decoded(Text().encoded("caf\u{e9}")), "caf\u{e9}");
+    test.is(Text().encoded("").size(), 0);
+    test.is(Bytes().decoded([byte(255)]), [byte(255)]);
+    test.is([Bytes().kind(), Int64().kind(), Text().kind()], [0, 1, 2]);
+}
+
+test "settings are checked before anything opens" {
+    test.is(
+        test.throws(RedbError) {
+            Redb(path: "");
+        },
+        RedbError.invalid_argument("the path is empty")
+    );
+    test.is(
+        test.throws(RedbError) {
+            Table(name: "", keys: Text(), values: Text());
+        },
+        RedbError.invalid_argument("a table name must not be empty")
+    );
+    test.is(Table(name: "t", keys: Int64(), values: Bytes()).name(), "t");
+}
+
+test "durabilities and failures map to the extension's codes" {
+    test.is(RedbDurability(durability: Durability.none).code(), 2);
+    test.is(RedbDurability(durability: Durability.two_phase).code(), 1);
+}
