@@ -55,7 +55,7 @@ project and compared with `examples/quickstart.expected`; `scripts/check.sh` kee
 identical to both.
 
 <!-- quickstart:begin -->
-```okkama
+```typescript
 module quickstart;
 
 import "pkg/redb/src/redb" take Redb, Table, Bound, Text, Int64, Bytes, RedbError;
